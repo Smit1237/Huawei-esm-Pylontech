@@ -39,12 +39,12 @@ struct BankView {
     float    packV, current;  // Pack voltage in V and current in A. A positive current shows charge.
     int      tmin, tmax;
     int      cclA, dclA;      // Aggregate charge and discharge limits in A.
-    // Per-pack SOC for the row. Index 0 to nPacks-1. A value of -1 shows absent.
-    int      packSoc[6];
-    int      packAddr[6];
+    // Per-pack SOC for the row. Index 0 to min(nPacks, 8)-1.
+    int      packSoc[8];
+    int      packAddr[8];
     // Link & charge state status.
     const char *ip;           // WiFi IP address, or the text "WiFi...".
-    const char *chgTag;       // Short charge state tag: "STOP", "FLT", or "BULK".
+    const char *chgTag;       // Short charge state tag: "STOP", "FLT", "CUT", or "BULK".
     bool     mqttOn, mqttOk;
     uint32_t deyeAgeMs;       // Time in ms since the last Deye poll. UINT32_MAX shows no poll yet.
 };
