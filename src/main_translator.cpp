@@ -222,12 +222,38 @@ static void esmTask(void *) {
             uint16_t minCell = 0xFFFF;
             for (uint8_t i = 0; i < local.nCells; i++)
                 if (local.cells[i] < minCell) minCell = local.cells[i];
+            float tailLimitA = (float)(local.capAh ? local.capAh : 100) * 0.01f; // YamBMS 0.01C tail cutoff
             bool cellFloorTrip = (minCell != 0xFFFF) &&
                                  ((fabsf(local.current) <= 1.0f && minCell < 3260) || minCell < 3150);
-            if (local.soc == 100 && fabsf(local.current) <= 0.5f && (minCell == 0xFFFF || minCell >= 3310))
-                local.fullStop = true;
-            else if (local.soc <= 96 || cellFloorTrip)
-                local.fullStop = false;
+            static uint32_t fullStartMs = 0, cutStartMs = 0;
+            static bool bootInit = false;
+            uint32_t nowMs = millis();
+            bool fullValid = (local.soc == 100 && (minCell == 0xFFFF || minCell >= 3310));
+            if (!bootInit) {
+                bootInit = true;
+                if (fullValid && fabsf(local.current) <= tailLimitA) local.fullStop = true;
+            } else if (local.fullStop) {
+                if (local.soc <= 96 || cellFloorTrip) {
+                    local.fullStop = false;
+                    fullStartMs = cutStartMs = 0;
+                }
+            } else {
+                if (local.soc == 100 && (minCell == 0xFFFF || minCell >= 3340)) {
+                    if (!fullStartMs) fullStartMs = nowMs;
+                } else if (local.soc < 100) {
+                    fullStartMs = 0;
+                }
+                if (fullValid && fabsf(local.current) <= tailLimitA) {
+                    if (!cutStartMs) cutStartMs = nowMs;
+                } else {
+                    cutStartMs = 0;
+                }
+                if ((cutStartMs && nowMs - cutStartMs >= 180000UL) ||
+                    (fullStartMs && nowMs - fullStartMs >= 1800000UL)) {
+                    local.fullStop = true;
+                    fullStartMs = cutStartMs = 0;
+                }
+            }
 
             local.valid = true;
             local.ts    = millis();

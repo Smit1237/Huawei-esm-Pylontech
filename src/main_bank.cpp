@@ -62,7 +62,7 @@
 // Increase this on each build. Then you can confirm the live image in the
 // WebUI header and the serial banner. This proves that an OTA push worked.
 #ifndef FW_VERSION
-#define FW_VERSION "bank-2.5.1-exp"
+#define FW_VERSION "bank-2.6-exp"
 #endif
 #ifndef ESM_TX_PIN
 #define ESM_TX_PIN 33
@@ -80,15 +80,16 @@
 #define DEYE_ADDR 0x02
 #endif
 
-static const uint8_t PACK_ADDR[] = { 214, 215, 216, 217 };
-#define NUM_PACKS (sizeof(PACK_ADDR) / sizeof(PACK_ADDR[0]))
+static constexpr uint8_t BASE_PACK_ADDR = 214; // Huawei ESM daisy-chain starts at slave ID 214
+static constexpr uint8_t MAX_PACKS      = 16;  // Up to 16 parallel packs (addresses 214..229)
 #define STALE_MS  15000       // If a pack stays unreadable this long, drop it from the bank.
 
 HuaweiESM  esm(Serial1, ESM_RX_PIN, ESM_TX_PIN);
 PylontechEmu deye(Serial2, DEYE_ADDR);
 
 struct Pack {
-    uint8_t  addr;
+    uint8_t  addr = 0;
+    bool     discovered = false; // true once this address has answered on the RS485 bus
     bool     authed = false;
     bool     audited = false;
     uint8_t  fails = 0;
@@ -120,9 +121,11 @@ struct PackAudit {
     uint32_t accCycMask = 0;
 };
 
-static Pack pk[NUM_PACKS];
-static PackAudit pa[NUM_PACKS];
+static Pack pk[MAX_PACKS];
+static Pack uiPacks[MAX_PACKS];          // loopTask scratch buffer (keeps 2.8 KB off the stack)
+static PackAudit pa[MAX_PACKS];
 static volatile bool g_auditRefresh = false;
+static volatile bool g_rescanBus = false;// triggers an immediate RS485 address discovery sweep
 static PackSnapshot agg;                 // aggregate given to the Deye emulator
 static SemaphoreHandle_t mux;            // guards pk[] and agg
 static TaskHandle_t esmH = nullptr, deyeH = nullptr;  // suspended during a web OTA
@@ -147,12 +150,14 @@ struct Config {
     char     ntp2[48] = "";
     char     ntp3[48] = "";
     char     tz[40]   = "Europe/Moscow"; // IANA name or raw POSIX (the offset sign is INVERTED)
-    // Charge & BMS reporting policy (persisted in NVS "bank")
+    // Pack chain & YamBMS-aligned charge controller policy (persisted in NVS "bank")
+    uint8_t  packCount    = 0;           // 0 = Auto-Discover (214..229), 1..16 = fixed chain count
     uint8_t  chgMode      = CHG_MODE_UPS_STOP;
     uint8_t  rebulkSoc    = 96;          // % bank SOC threshold to start a new Bulk cycle (70..99)
     uint8_t  rebulkDays   = 14;          // periodic top-balance interval in days (0 = disabled, 1..60)
+    uint8_t  eocTimerMin  = 30;          // YamBMS max absorption EOC timer at 100% SOC (0 = off, 5..120 min)
     uint16_t floatVoltDv  = 501;         // target Float CVL in 0.1 V (501 = 50.1 V = 3.340 V/cell)
-    bool     ahCycles     = true;        // true = report Ah-equivalent cycles (ah/cap) to Deye 0x61
+    bool     ahCycles     = true;        // true = report Ah-equivalent cycles (ah/cap) to Pylontech 0x61
     uint32_t lastEocEpoch = 0;           // UTC epoch of last completed full charge
     // WiFi credentials persisted in NVS ("wifi" + "bank" + esp_wifi net80211),
     // surviving OTA updates and normal USB reflashes.
@@ -165,12 +170,19 @@ static bool wifiNvsExplicit = false;     // true once "wifi" NVS namespace is in
 static volatile bool pendingSaveEocTs = false;
 
 struct ChargeCtrlState {
-    bool     eocLatched     = false;     // true = EOC reached, waiting for Rebulk (Stop or Float)
-    bool     forceBulk      = false;     // manual Force Rebulk requested via WebUI
-    uint16_t activeFloatDv  = 501;       // current stepped Follow-Float CVL in 0.1 V
-    uint64_t lastEocMonoS   = 0;         // monotonic seconds at last EOC
-    uint64_t bulkHoldUntilS = 0;         // min Bulk hold window when manual/timer rebulk fires at 100%
-    uint64_t lastFloatStepS = 0;         // monotonic seconds of last Follow-Float 60s decrement
+    bool     bootDone        = false;    // true after initial boot scan & first full bank pass
+    bool     eocLatched      = false;    // true = EOC reached, waiting for Rebulk (Stop or Float)
+    bool     cutoffPhase     = false;    // true = YamBMS Cut-Off tail settle active (180s window)
+    bool     forceBulk       = false;    // manual Force Rebulk requested via WebUI
+    uint16_t activeFloatDv   = 501;      // current stepped Follow-Float CVL in 0.1 V
+    uint16_t cutoffElapsedS  = 0;        // seconds elapsed in 180s Cut-Off settle window
+    uint16_t eocTimerElapsedS = 0;       // seconds elapsed in 30m 100%-SOC EOC cap timer
+    float    tailLimitA      = 1.0f;     // capacity-scaled 0.01C EOC tail threshold (A)
+    uint64_t lastEocMonoS    = 0;        // monotonic seconds at last EOC
+    uint64_t bulkHoldUntilS  = 0;        // min Bulk hold window when manual/timer rebulk fires at 100%
+    uint64_t lastFloatStepS  = 0;        // monotonic seconds of last Follow-Float 60s decrement
+    uint64_t cutoffSinceS    = 0;        // monotonic seconds when Cut-Off tail criteria became valid
+    uint64_t fullSinceS      = 0;        // monotonic seconds when all packs hit 100% SOC in Bulk
 };
 static ChargeCtrlState chgSt;
 
@@ -219,9 +231,11 @@ static void loadCfg() {
         prefs.getString("ntp2", cfg.ntp2, sizeof(cfg.ntp2));
         prefs.getString("ntp3", cfg.ntp3, sizeof(cfg.ntp3));
         { String z = prefs.getString("tz", "Europe/Moscow"); z.toCharArray(cfg.tz, sizeof(cfg.tz)); }
+        cfg.packCount    = prefs.getUChar("pcks", 0);
         cfg.chgMode      = prefs.getUChar("cmode", CHG_MODE_UPS_STOP);
         cfg.rebulkSoc    = prefs.getUChar("rbsoc", 96);
         cfg.rebulkDays   = prefs.getUChar("rbdays", 14);
+        cfg.eocTimerMin  = prefs.getUChar("eocm", 30);
         cfg.floatVoltDv  = prefs.getUShort("fltdv", 501);
         cfg.ahCycles     = prefs.getBool("ahcyc", true);
         cfg.lastEocEpoch = prefs.getULong("eocts", 0);
@@ -229,10 +243,13 @@ static void loadCfg() {
         prefs.getString("wpass", cfg.wifiPass, sizeof(cfg.wifiPass));
         prefs.end();
     }
+    if (cfg.packCount > MAX_PACKS) cfg.packCount = 0;
     if (cfg.chgMode > CHG_MODE_SOLAR_FLOAT) cfg.chgMode = CHG_MODE_UPS_STOP;
-    if (cfg.rebulkSoc < 70)  cfg.rebulkSoc = 70;
-    if (cfg.rebulkSoc > 99)  cfg.rebulkSoc = 99;
-    if (cfg.rebulkDays > 60) cfg.rebulkDays = 60;
+    if (cfg.rebulkSoc < 70)   cfg.rebulkSoc = 70;
+    if (cfg.rebulkSoc > 99)   cfg.rebulkSoc = 99;
+    if (cfg.rebulkDays > 60)  cfg.rebulkDays = 60;
+    if (cfg.eocTimerMin > 120) cfg.eocTimerMin = 30;
+    if (cfg.eocTimerMin > 0 && cfg.eocTimerMin < 5) cfg.eocTimerMin = 5;
     if (cfg.floatVoltDv < 490) cfg.floatVoltDv = 490;
     if (cfg.floatVoltDv > 535) cfg.floatVoltDv = 535;
     chgSt.activeFloatDv = cfg.floatVoltDv;
@@ -272,9 +289,11 @@ static void saveCfg() {
         prefs.putString("ntp2", cfg.ntp2);
         prefs.putString("ntp3", cfg.ntp3);
         prefs.putString("tz", cfg.tz);
+        prefs.putUChar("pcks", cfg.packCount);
         prefs.putUChar("cmode", cfg.chgMode);
         prefs.putUChar("rbsoc", cfg.rebulkSoc);
         prefs.putUChar("rbdays", cfg.rebulkDays);
+        prefs.putUChar("eocm", cfg.eocTimerMin);
         prefs.putUShort("fltdv", cfg.floatVoltDv);
         prefs.putBool("ahcyc", cfg.ahCycles);
         prefs.putULong("eocts", cfg.lastEocEpoch);
@@ -438,6 +457,10 @@ static void extractSerial(const char *blob, char *out, size_t n) {
     out[i] = 0;
 }
 
+static inline bool slotActive(unsigned idx, const Pack &p, uint8_t packCfg) {
+    return packCfg > 0 ? (idx < packCfg) : p.discovered;
+}
+
 static uint32_t readBlockSafe(uint16_t startReg, uint8_t count, uint16_t *out) {
     memset(out, 0, count * sizeof(uint16_t));
     if (esm.readRegisters(startReg, count, out, 500)) {
@@ -502,6 +525,7 @@ static void pollPack(unsigned idx, bool deep) {
             p.nextProbeMs = millis() + (p.fails > 2 ? 10000 : 2000);
             return;
         }
+        p.discovered = true;
         p.authed = esm.authenticate();
         if (!p.authed) {
             p.fails++;
@@ -524,7 +548,7 @@ static void pollPack(unsigned idx, bool deep) {
                 strncpy(pa[idx].archive, blob, sizeof(pa[idx].archive) - 1);
                 pa[idx].archive[sizeof(pa[idx].archive) - 1] = 0;
             }
-            xSemaphoreGive(mux);                 // guards the cross-task serial/archive read
+            xSemaphoreGive(mux);         // guards the cross-task serial/archive read
         }
     }
     EsmMainData d;
@@ -582,24 +606,52 @@ static void pollPack(unsigned idx, bool deep) {
         }
     }
 
-    if (xSemaphoreTake(mux, pdMS_TO_TICKS(50)) == pdTRUE) { p.s = n; xSemaphoreGive(mux); }
+    if (xSemaphoreTake(mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+        p.discovered = true;
+        p.s = n;
+        xSemaphoreGive(mux);
+    }
+}
+
+// Fast sequential scan of Huawei daisy-chain addresses 214..229.
+// Stops early once >=1 pack is found and 2 consecutive addresses are silent (< 1.5s typical).
+static void scanPackChain() {
+    int found = 0, missesAfterFound = 0;
+    for (unsigned i = 0; i < MAX_PACKS; i++) {
+        esm.setTarget(pk[i].addr, false);
+        if (esm.ping(250)) {
+            if (xSemaphoreTake(mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+                pk[i].discovered = true;
+                pk[i].nextProbeMs = 0;
+                xSemaphoreGive(mux);
+            } else {
+                pk[i].discovered = true;
+            }
+            found++;
+            missesAfterFound = 0;
+            Serial.printf("[esm] discovered pack @%u\n", pk[i].addr);
+        } else {
+            if (found > 0 && ++missesAfterFound >= 2) break;
+            if (found == 0 && i >= 5) break; // if 214..219 all silent at boot, defer to background probe
+        }
+    }
 }
 
 // Combine the fresh packs into `agg`. The ESM task calls this under mux.
 // Rules for the parallel bus:
+//   * Dynamically scales across any discovered or configured pack count (1..16 packs).
 //   * Average terminal/pack voltage; sum parallel currents and charge/discharge limits.
 //   * SOH-weighted, properly rounded SOC across active packs; report both avg & min SOH,
-//     and both avg & max cycle counts.
-//   * Report true global max/min cell voltage across all 60 cells (with exact pack+cell
-//     position) for OV/UV protection, while tracking within-pack spread for cell imbalance.
-//   * Compute true arithmetic mean across all valid NTC sensors (all 60 thermistors).
+//     and both Ah-equivalent & raw cycle counts.
+//   * YamBMS-aligned EOC controller: capacity-scaled 0.01C Cut-Off tail threshold with
+//     180s settle window + configurable max absorption EOC timer (30 min default).
 static void aggregate() {
     uint32_t now = millis();
     uint64_t monoS = (uint64_t)(esp_timer_get_time() / 1000000ULL);
     int n = 0, nWithLimits = 0;
     bool allFull = true;
     uint8_t minPackSoc = 100;
-    float sumV = 0, sumBusV = 0, sumI = 0;
+    float sumV = 0, sumBusV = 0, sumI = 0, maxPackChgI = 0;
     uint32_t weightedSocNum = 0, weightedSocDen = 0;
     uint32_t sumSoh = 0, sumRawCyc = 0, sumEfcCyc = 0;
     int minSoh = 100;
@@ -615,8 +667,9 @@ static void aggregate() {
     uint16_t cvl = 0, dvl = 0;
     uint16_t orSysF = 0, orCellF = 0, orProt = 0, orWarn = 0, orSpec = 0;
 
-    for (unsigned i = 0; i < NUM_PACKS; i++) {
+    for (unsigned i = 0; i < MAX_PACKS; i++) {
         Pack &p = pk[i];
+        if (!slotActive(i, p, cfg.packCount)) continue;
         if (!p.s.valid || now - p.s.ts > STALE_MS) continue;
         n++;
         sumCapAh += (p.s.capAh ? p.s.capAh : 100);
@@ -625,6 +678,7 @@ static void aggregate() {
         sumV += p.s.packV;
         sumBusV += p.s.busV;
         sumI += p.s.current;
+        if (p.s.current > maxPackChgI) maxPackChgI = p.s.current;
 
         uint32_t w = p.s.soh > 0 ? p.s.soh : 100;
         weightedSocNum += (uint32_t)p.s.soc * w;
@@ -698,12 +752,19 @@ static void aggregate() {
             bankMinT = min<int16_t>(bankMinT, bankMinSensorT);
         }
 
-        // Dual-mode post-EOC controller (selectable in WebUI, persisted in NVS):
-        //   * Mode 0 (UPS Stop):   CCL = 0 A when full; stays parked across brief brownouts
-        //                          until Rebulk SOC / periodic Rebulk Days / low-cell floor.
-        //   * Mode 1 (Follow-Float): YamBMS-style Follow-Float CVL step-down (0.1 V / 60s
-        //                          behind relaxing pack voltage so Deye never overvoltage-dumps)
-        //                          while keeping gentle CCL open until Rebulk triggers.
+        // YamBMS-aligned EOC & Rebulk state machine, automatically scaled by totalCapAh:
+        //   * Tail current threshold = 0.01C of active bank capacity (1.0 A per 100 Ah pack,
+        //     e.g. 4.0 A for 4 packs) AND max single-pack charge current <= 1.2 A (0.012C).
+        //   * Cut-Off phase requires 180s continuous settle before declaring EOC (instant on boot
+        //     if already full & settled so reboots never force an absorption pulse).
+        //   * EOC Timer (default 30 min) caps max absorption duration once all packs hit 100% SOC
+        //     so Huawei's internal ~0.6 A/pack equalizer trickle can never hold Bulk indefinitely.
+        float tailLimitA = (float)sumCapAh * 0.01f;
+        if (tailLimitA < 0.8f) tailLimitA = 0.8f;
+        chgSt.tailLimitA = tailLimitA;
+        bool tailSettled = (fabsf(sumI) <= tailLimitA) && (maxPackChgI <= 1.2f);
+        bool fullCellsOk = allFull && (bankMinCell == 0xFFFF || bankMinCell >= 3310);
+
         uint32_t ep = epochNow();
         if (ep > 0 && cfg.lastEocEpoch == 0 && chgSt.eocLatched) {
             cfg.lastEocEpoch = ep;
@@ -722,7 +783,26 @@ static void aggregate() {
             }
         }
 
-        if (chgSt.eocLatched) {
+        if (!chgSt.bootDone) {
+            chgSt.bootDone = true;
+            if (fullCellsOk && tailSettled && !daysDue) {
+                chgSt.eocLatched     = true;
+                chgSt.lastEocMonoS   = monoS;
+                // Update lastEocEpoch on boot if unset OR if pack is freshly charged (>=3360mV)
+                if (ep > 0 && (cfg.lastEocEpoch == 0 || bankMaxCell >= 3360)) {
+                    cfg.lastEocEpoch = ep;
+                    pendingSaveEocTs = true;
+                }
+                uint16_t liveDv = (uint16_t)ceilf(avgPackV * 10.0f);
+                chgSt.activeFloatDv  = max<uint16_t>(cfg.floatVoltDv, min<uint16_t>(cvl, liveDv));
+                chgSt.lastFloatStepS = monoS;
+            }
+        } else if (chgSt.eocLatched) {
+            chgSt.cutoffPhase      = false;
+            chgSt.cutoffSinceS     = 0;
+            chgSt.fullSinceS       = 0;
+            chgSt.cutoffElapsedS   = 0;
+            chgSt.eocTimerElapsedS = 0;
             if (chgSt.forceBulk || avgSoc <= cfg.rebulkSoc || minPackSoc <= packRebulkSoc ||
                 cellFloorTrip || daysDue) {
                 bool holdAt100 = (chgSt.forceBulk || daysDue) && allFull;
@@ -733,15 +813,48 @@ static void aggregate() {
         } else {
             if (chgSt.forceBulk) {
                 chgSt.forceBulk = false;
+                chgSt.cutoffSinceS = 0;
+                chgSt.fullSinceS   = 0;
                 if (allFull && chgSt.bulkHoldUntilS < monoS + 300) chgSt.bulkHoldUntilS = monoS + 300;
             }
-            if (monoS >= chgSt.bulkHoldUntilS && allFull && fabsf(sumI) <= 0.5f &&
-                (bankMinCell == 0xFFFF || bankMinCell >= 3310)) {
-                bool hadBulkSession  = (chgSt.bulkHoldUntilS > 0) || (chgSt.lastEocMonoS > 0);
-                chgSt.eocLatched     = true;
-                chgSt.bulkHoldUntilS = 0;
-                chgSt.lastEocMonoS   = monoS;
-                if (ep > 0 && (hadBulkSession || cfg.lastEocEpoch == 0)) {
+
+            // 1. YamBMS EOC Timer: starts once all packs reach 100% SOC at charging voltage (>=3340mV)
+            if (allFull && (bankMinCell == 0xFFFF || bankMinCell >= 3340)) {
+                if (chgSt.fullSinceS == 0) chgSt.fullSinceS = monoS;
+                uint64_t el = monoS - chgSt.fullSinceS;
+                chgSt.eocTimerElapsedS = el > 65535 ? 65535 : (uint16_t)el;
+            } else if (!allFull) {
+                chgSt.fullSinceS = 0;
+                chgSt.eocTimerElapsedS = 0;
+            }
+
+            // 2. YamBMS Cut-Off Phase: 180s continuous tail-current settle at <= 0.01C
+            if (fullCellsOk && tailSettled && monoS >= chgSt.bulkHoldUntilS) {
+                if (chgSt.cutoffSinceS == 0) chgSt.cutoffSinceS = monoS;
+                chgSt.cutoffPhase = true;
+                uint64_t el = monoS - chgSt.cutoffSinceS;
+                chgSt.cutoffElapsedS = el > 65535 ? 65535 : (uint16_t)el;
+            } else {
+                chgSt.cutoffSinceS   = 0;
+                chgSt.cutoffPhase    = false;
+                chgSt.cutoffElapsedS = 0;
+            }
+
+            bool cutoffDone  = (chgSt.cutoffSinceS > 0) && ((monoS - chgSt.cutoffSinceS) >= 180ULL);
+            bool eocTimerHit = (cfg.eocTimerMin > 0) && (chgSt.fullSinceS > 0) &&
+                               (monoS >= chgSt.bulkHoldUntilS) &&
+                               ((monoS - chgSt.fullSinceS) >= (uint64_t)cfg.eocTimerMin * 60ULL);
+
+            if (cutoffDone || eocTimerHit) {
+                chgSt.eocLatched       = true;
+                chgSt.cutoffPhase      = false;
+                chgSt.bulkHoldUntilS   = 0;
+                chgSt.cutoffSinceS     = 0;
+                chgSt.fullSinceS       = 0;
+                chgSt.cutoffElapsedS   = 0;
+                chgSt.eocTimerElapsedS = 0;
+                chgSt.lastEocMonoS     = monoS;
+                if (ep > 0) {
                     cfg.lastEocEpoch = ep;
                     pendingSaveEocTs = true;
                 }
@@ -825,23 +938,78 @@ static void aggregate() {
 }
 
 static void esmTask(void *) {
-    for (unsigned i = 0; i < NUM_PACKS; i++) pk[i].addr = PACK_ADDR[i];
-    esm.setTarget(PACK_ADDR[0], false);  // starts UART1 on the ESM bus
+    for (unsigned i = 0; i < MAX_PACKS; i++) pk[i].addr = BASE_PACK_ADDR + i;
+    esm.setTarget(pk[0].addr, false);    // starts UART1 on the ESM bus
     delay(200);
-    uint32_t deepCtr = 0;
+    if (cfg.packCount == 0) scanPackChain();
+
+    uint32_t deepCtr = 0, lastBgProbeMs = millis();
+    unsigned bgCursor = 0;
     for (;;) {
         if (g_auditRefresh) {
             g_auditRefresh = false;
-            for (unsigned i = 0; i < NUM_PACKS; i++) pk[i].audited = false;
+            for (unsigned i = 0; i < MAX_PACKS; i++) pk[i].audited = false;
         }
-        for (unsigned i = 0; i < NUM_PACKS; i++) {
-            bool deep = !pk[i].s.haveLimits || !pk[i].s.valid || ((deepCtr++ % (NUM_PACKS * 3)) < NUM_PACKS);
+        if (g_rescanBus) {
+            g_rescanBus = false;
+            if (xSemaphoreTake(mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+                uint32_t tNow = millis();
+                for (unsigned i = 0; i < MAX_PACKS; i++) {
+                    if (!pk[i].s.valid || tNow - pk[i].s.ts > STALE_MS) {
+                        pk[i].discovered = false;
+                        pk[i].authed = false;
+                        pk[i].nextProbeMs = 0;
+                    }
+                }
+                xSemaphoreGive(mux);
+            }
+            if (cfg.packCount == 0) scanPackChain();
+        }
+
+        uint8_t pCfg = cfg.packCount;
+        unsigned activeSlots = 0;
+        for (unsigned i = 0; i < MAX_PACKS; i++)
+            if (slotActive(i, pk[i], pCfg)) activeSlots++;
+
+        // If Auto-Discover found 0 packs at boot (e.g. DC breaker was off), gently probe 214..217
+        if (pCfg == 0 && activeSlots == 0) {
+            scanPackChain();
+            for (unsigned i = 0; i < MAX_PACKS; i++)
+                if (pk[i].discovered) activeSlots++;
+        }
+
+        unsigned span = activeSlots ? activeSlots : 1;
+        for (unsigned i = 0; i < MAX_PACKS; i++) {
+            if (!slotActive(i, pk[i], pCfg)) continue;
+            bool deep = !pk[i].s.haveLimits || !pk[i].s.valid || ((deepCtr++ % (span * 3)) < span);
             pollPack(i, deep);
         }
+
+        // Background hot-plug discovery in Auto mode: ping 1 undiscovered slot every 30s (250 ms)
+        if (pCfg == 0 && millis() - lastBgProbeMs >= 30000UL) {
+            lastBgProbeMs = millis();
+            for (unsigned step = 0; step < MAX_PACKS; step++) {
+                unsigned idx = (bgCursor++) % MAX_PACKS;
+                if (!pk[idx].discovered) {
+                    esm.setTarget(pk[idx].addr, false);
+                    if (esm.ping(250)) {
+                        if (xSemaphoreTake(mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+                            pk[idx].discovered = true;
+                            xSemaphoreGive(mux);
+                        } else {
+                            pk[idx].discovered = true;
+                        }
+                        Serial.printf("[esm] hot-plug discovered pack @%u\n", pk[idx].addr);
+                    }
+                    break;
+                }
+            }
+        }
+
         if (xSemaphoreTake(mux, pdMS_TO_TICKS(50)) == pdTRUE) { aggregate(); xSemaphoreGive(mux); }
         // Audit at most 1 pack per outer loop so real-time BMS telemetry never pauses
-        for (unsigned i = 0; i < NUM_PACKS; i++) {
-            if (pk[i].authed && !pk[i].audited) {
+        for (unsigned i = 0; i < MAX_PACKS; i++) {
+            if (slotActive(i, pk[i], pCfg) && pk[i].authed && !pk[i].audited) {
                 auditPack(i);
                 break;
             }
@@ -888,9 +1056,10 @@ static void packEffectiveDa(const PackSnapshot &ps, const PackSnapshot &bankAgg,
     PylontechEmu::effectiveLimits(tmp, cclDa, dclDa);
 }
 
-static const char *chargeStateName(const PackSnapshot &a) {
+static const char *chargeStateName(const PackSnapshot &a, bool cutoffPhase) {
     if (a.fullStop)  return "eoc_stop";
     if (a.floatMode) return "float";
+    if (cutoffPhase) return "cutoff";
     return "bulk";
 }
 
@@ -898,18 +1067,18 @@ static void mqttPublish() {
     if (!cfg.mqttEnable || !mqtt.connected()) return;
     char topic[80], buf[896];            // per-pack payload with full cell and temp arrays and faults
 
-    PackSnapshot a; Pack local[NUM_PACKS];
+    PackSnapshot a; ChargeCtrlState cs;
     if (xSemaphoreTake(mux, pdMS_TO_TICKS(50)) == pdTRUE) {
-        a = agg;
-        for (unsigned i = 0; i < NUM_PACKS; i++) local[i] = pk[i];
+        a = agg; cs = chgSt;
+        for (unsigned i = 0; i < MAX_PACKS; i++) uiPacks[i] = pk[i];
         xSemaphoreGive(mux);
     } else return;
 
     uint32_t now = millis();
     uint32_t ts = epochNow();            // 0 until NTP syncs
     int nfresh = 0;
-    for (unsigned i = 0; i < NUM_PACKS; i++)
-        if (local[i].s.valid && now - local[i].s.ts < STALE_MS) nfresh++;
+    for (unsigned i = 0; i < MAX_PACKS; i++)
+        if (slotActive(i, uiPacks[i], cfg.packCount) && uiPacks[i].s.valid && now - uiPacks[i].s.ts < STALE_MS) nfresh++;
 
     // aggregate
     if (a.valid) {
@@ -924,15 +1093,16 @@ static void mqttPublish() {
                  tavgVal, a.tmin, a.tmax, a.cyclesAvg, a.cycles,
                  a.efcCyclesAvg, a.efcCycles, a.rawCyclesAvg, a.rawCycles,
                  a.maxSpread == 0xFFFF ? 0 : a.maxSpread,
-                 a.ccl_raw / 10.0, a.dcl_raw / 10.0, a.cvl_raw / 10.0, chargeStateName(a),
+                 a.ccl_raw / 10.0, a.dcl_raw / 10.0, a.cvl_raw / 10.0, chargeStateName(a, cs.cutoffPhase),
                  nfresh, ts);
         snprintf(topic, sizeof(topic), "%s/bank", cfg.topic);
         mqtt.publish(topic, buf);
     }
     // per pack
     if (cfg.perPack) {
-        for (unsigned i = 0; i < NUM_PACKS; i++) {
-            Pack &p = local[i];
+        for (unsigned i = 0; i < MAX_PACKS; i++) {
+            Pack &p = uiPacks[i];
+            if (!slotActive(i, p, cfg.packCount)) continue;
             if (!p.s.valid || now - p.s.ts > STALE_MS) continue;
             uint16_t hi = 0, lo = 0xFFFF;
             for (uint8_t c = 0; c < p.s.nCells; c++) { if (p.s.cells[c] > hi) hi = p.s.cells[c]; if (p.s.cells[c] < lo) lo = p.s.cells[c]; }
@@ -1085,14 +1255,14 @@ static void startWifi() {
 }
 
 static String htmlPage() {
-    PackSnapshot a; Pack local[NUM_PACKS]; ChargeCtrlState cs;
+    PackSnapshot a; ChargeCtrlState cs;
     if (xSemaphoreTake(mux, pdMS_TO_TICKS(50)) == pdTRUE) {
         a = agg; cs = chgSt;
-        for (unsigned i = 0; i < NUM_PACKS; i++) local[i] = pk[i];
+        for (unsigned i = 0; i < MAX_PACKS; i++) uiPacks[i] = pk[i];
         xSemaphoreGive(mux);
     }
     String h = F("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-                 "<style>body{font-family:system-ui;margin:16px;max-width:700px}"
+                 "<style>body{font-family:system-ui;margin:16px;max-width:720px}"
                  "table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:4px 6px;font-size:13px;text-align:right}"
                  "th:first-child,td:first-child{text-align:left}input,select{padding:4px 6px;margin:3px 0}fieldset{margin:12px 0}"
                  ".lbl{display:inline-block;min-width:128px}.b{font-size:22px;font-weight:bold;margin:8px 0 4px}"
@@ -1111,14 +1281,21 @@ static String htmlPage() {
              + WiFi.localIP().toString() + " &nbsp; <span style='color:#666'>(saved in NVS)</span></p>";
     }
     uint32_t now = millis();
-    uint32_t nomCcl = 0, nomDcl = 0;
-    for (unsigned i = 0; i < NUM_PACKS; i++) {
-        Pack &p = local[i];
-        if (p.s.valid && now - p.s.ts < STALE_MS && p.s.haveLimits) {
-            uint16_t pc, pd, nc, nd;
-            packEffectiveDa(p.s, a, pc, pd, nc, nd);
-            nomCcl += nc;
-            nomDcl += nd;
+    uint32_t nomCcl = 0, nomDcl = 0, totCapAh = 0;
+    int nDisc = 0, nOn = 0;
+    for (unsigned i = 0; i < MAX_PACKS; i++) {
+        Pack &p = uiPacks[i];
+        if (p.discovered) nDisc++;
+        if (!slotActive(i, p, cfg.packCount)) continue;
+        if (p.s.valid && now - p.s.ts < STALE_MS) {
+            nOn++;
+            totCapAh += (p.s.capAh ? p.s.capAh : 100);
+            if (p.s.haveLimits) {
+                uint16_t pc, pd, nc, nd;
+                packEffectiveDa(p.s, a, pc, pd, nc, nd);
+                nomCcl += nc;
+                nomDcl += nd;
+            }
         }
     }
     h += F("<div id=live>");
@@ -1131,6 +1308,9 @@ static String htmlPage() {
         } else if (a.floatMode) {
             badge = "<span class=pill style='background:#e0f0ff;color:#0b5394'>Follow-Float &bull; CVL "
                     + String(a.cvl_raw / 10.0, 1) + " V (target " + String(cfg.floatVoltDv / 10.0, 1) + " V)</span>";
+        } else if (cs.cutoffPhase) {
+            badge = "<span class=pill style='background:#fef7d6;color:#7a5a00'>Cut-Off ("
+                    + String(cs.cutoffElapsedS) + "/180s) &bull; Tail &le; " + String(cs.tailLimitA, 1) + " A</span>";
         } else {
             badge = "<span class=pill style='background:#fff0d6;color:#9c5700'>Bulk Charge &bull; CVL "
                     + String(a.cvl_raw / 10.0, 1) + " V</span>";
@@ -1149,17 +1329,23 @@ static String htmlPage() {
         if (nomDcl > a.dcl_raw) {
             dclTxt += " <span style='color:#666;font-size:12px'>(tapered &bull; max " + String(nomDcl / 10.0, 1) + " A)</span>";
         }
-        h += "<p id=lv_sub style='margin:4px 0 10px;line-height:1.5'>SOH " + String(a.soh) + "% (min " + String(a.sohMin ? a.sohMin : a.soh) + "%) &nbsp; "
+        String chainStr = String(nOn) + " pack" + (nOn == 1 ? "" : "s") + " online (" + String(totCapAh) + " Ah"
+                          + (cfg.packCount == 0 ? ", auto-discovered" : (", fixed " + String(cfg.packCount))) + ")";
+        h += "<p id=lv_sub style='margin:4px 0 10px;line-height:1.5'><b>" + chainStr + "</b> &bull; "
+             + "SOH " + String(a.soh) + "% (min " + String(a.sohMin ? a.sohMin : a.soh) + "%) &nbsp; "
              + String(tavgVal, 1) + " &deg;C (" + String(a.tmin) + ".." + String(a.tmax) + " &deg;C) &nbsp; "
              + "Cells " + String(a.nCells >= 2 ? a.cells[1] : 0) + ".." + String(a.nCells ? a.cells[0] : 0) + " mV (&Delta;"
              + String(a.maxSpread == 0xFFFF ? 0 : a.maxSpread) + " mV)<br>"
              + "Cycles: <b>" + String(a.efcCyclesAvg) + " avg / " + String(a.efcCycles) + " max</b> (Ah eq.) &bull; "
              + "<span style='color:#666'>" + String(a.rawCyclesAvg) + " avg / " + String(a.rawCycles) + " max (BMS events)</span><br>"
              + "CVL " + String(a.cvl_raw / 10.0, 1) + " V &nbsp; CCL " + cclTxt + " &nbsp; DCL " + dclTxt + "</p>";
-    } else h += "<p class=b id=lv_main>--</p><p id=lv_sub>reading packs...</p>";
+    } else h += "<p class=b id=lv_main>--</p><p id=lv_sub>scanning / reading packs...</p>";
     h += F("<table><thead><tr><th>Pack</th><th>Serial</th><th>SOC</th><th>V</th><th>A</th><th>SOH</th><th>Temp</th><th>Cycles (Ah / Evt)</th><th>CCL / DCL</th></tr></thead><tbody id=lv_tb>");
-    for (unsigned i = 0; i < NUM_PACKS; i++) {
-        Pack &p = local[i];
+    int rowsRendered = 0;
+    for (unsigned i = 0; i < MAX_PACKS; i++) {
+        Pack &p = uiPacks[i];
+        if (!slotActive(i, p, cfg.packCount) && !(cfg.packCount == 0 && nDisc == 0 && i == 0)) continue;
+        rowsRendered++;
         bool ok = p.s.valid && now - p.s.ts < STALE_MS;
         h += "<tr><td>" + String(p.addr) + "</td><td>" + String(p.serial) + "</td>";
         if (ok) {
@@ -1173,30 +1359,33 @@ static String htmlPage() {
                  + String(p.s.tmin) + ".." + String(p.s.tmax) + "</td><td>"
                  + String(efc) + " <span style='color:#888'>/ " + String(raw) + "</span></td><td>"
                  + String(pc / 10.0f, 0) + " / " + String(pd / 10.0f, 0) + " A</td>";
-        } else h += "<td colspan=7 style='color:#999'>--</td>";
+        } else h += "<td colspan=7 style='color:#999'>-- (offline)</td>";
         h += "</tr>";
     }
+    (void)rowsRendered;
     h += F("</tbody></table></div>"
            "<div style='margin:8px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap'>"
            "<form method=POST action=/rebulk style='margin:0'><button name=act value=bulk>Force Rebulk (Top-Balance Now)</button></form>"
            "<form method=POST action=/rebulk style='margin:0'><button name=act value=park>Park / EOC Now</button></form>"
+           "<form method=POST action=/rebulk style='margin:0'><button name=act value=rescan>Rescan RS485 Bus</button></form>"
            "<span style='color:#777;font-size:12px' id=lv_eoc>%EOCINFO%</span>"
            "</div>"
            "<script>"
            "setInterval(async()=>{"
            "try{const r=await fetch('/status',{cache:'no-store'});const j=await r.json();const a=j.agg;const c=j.chg;"
            "if(!a||!a.valid)return;"
-           "let nomC=0,nomD=0,tb='';"
+           "let nomC=0,nomD=0,totCap=0,nOn=0,tb='';"
            "for(const p of j.packs){"
            "tb+='<tr><td>'+p.addr+'</td><td>'+p.sn+'</td>';"
-           "if(p.ok){nomC+=p.nom_ccl;nomD+=p.nom_dcl;"
+           "if(p.ok){nOn++;totCap+=p.cap_ah;nomC+=p.nom_ccl;nomD+=p.nom_dcl;"
            "tb+='<td>'+p.soc+'%</td><td>'+p.v.toFixed(2)+'</td><td>'+p.i.toFixed(2)+'</td><td>'+p.soh+'%</td><td>'+p.tmin+'..'+p.tmax+'</td><td>'+p.efc+' <span style=\"color:#888\">/ '+p.cyc+'</span></td><td>'+p.ccl.toFixed(0)+' / '+p.dcl.toFixed(0)+' A</td>';}"
-           "else tb+=\"<td colspan=7 style='color:#999'>--</td>\";"
+           "else tb+=\"<td colspan=7 style='color:#999'>-- (offline)</td>\";"
            "tb+='</tr>';}"
            "document.getElementById('lv_tb').innerHTML=tb;"
            "let bg='';"
            "if(j.deye&&j.deye.fullStop)bg=\"<span class=pill style='background:#dff6e4;color:#0f6a28'>UPS EOC Stop &bull; Rebulk &le; \"+(c?c.rebulk_soc:96)+\"%</span>\";"
            "else if(a.float_mode)bg=\"<span class=pill style='background:#e0f0ff;color:#0b5394'>Follow-Float &bull; CVL \"+a.cvl.toFixed(1)+\" V (target \"+(c?c.float_target_v.toFixed(1):'50.1')+\" V)</span>\";"
+           "else if(c&&c.state==='cutoff')bg=\"<span class=pill style='background:#fef7d6;color:#7a5a00'>Cut-Off (\"+c.cutoff_s+\"/180s) &bull; Tail &le; \"+c.tail_limit_a.toFixed(1)+\" A</span>\";"
            "else bg=\"<span class=pill style='background:#fff0d6;color:#9c5700'>Bulk Charge &bull; CVL \"+a.cvl.toFixed(1)+\" V</span>\";"
            "const m=document.getElementById('lv_main');if(m)m.innerHTML=a.soc+'% &nbsp; '+a.v.toFixed(2)+' V &nbsp; '+a.i.toFixed(1)+' A &nbsp; '+bg;"
            "let ct=a.ccl.toFixed(1)+' A';"
@@ -1205,20 +1394,25 @@ static String htmlPage() {
            "else if(nomC>a.ccl+0.2)ct+=\" <span style='color:#666;font-size:12px'>(tapered &bull; max \"+nomC.toFixed(1)+\" A)</span>\";"
            "let dt=a.dcl.toFixed(1)+' A';"
            "if(nomD>a.dcl+0.2)dt+=\" <span style='color:#666;font-size:12px'>(tapered &bull; max \"+nomD.toFixed(1)+\" A)</span>\";"
-           "const s=document.getElementById('lv_sub');if(s)s.innerHTML='SOH '+a.soh+'% (min '+a.soh_min+'%) &nbsp; '+a.tavg.toFixed(1)+' &deg;C ('+a.tmin+'..'+a.tmax+' &deg;C) &nbsp; Cells '+a.cellmin+'..'+a.cellmax+' mV (&Delta;'+a.spread_max+' mV)<br>'"
+           "const chInfo='<b>'+nOn+' pack'+(nOn===1?'':'s')+' online ('+totCap+' Ah'+(c&&c.pack_cfg>0?', fixed '+c.pack_cfg:', auto-discovered')+')</b> &bull; ';"
+           "const s=document.getElementById('lv_sub');if(s)s.innerHTML=chInfo+'SOH '+a.soh+'% (min '+a.soh_min+'%) &nbsp; '+a.tavg.toFixed(1)+' &deg;C ('+a.tmin+'..'+a.tmax+' &deg;C) &nbsp; Cells '+a.cellmin+'..'+a.cellmax+' mV (&Delta;'+a.spread_max+' mV)<br>'"
            "+'Cycles: <b>'+a.efc_avg+' avg / '+a.efc_max+' max</b> (Ah eq.) &bull; <span style=\"color:#666\">'+a.raw_cyc_avg+' avg / '+a.raw_cyc_max+' max (BMS events)</span><br>'"
            "+'CVL '+a.cvl.toFixed(1)+' V &nbsp; CCL '+ct+' &nbsp; DCL '+dt;"
            "if(c&&c.last_eoc_str){const el=document.getElementById('lv_eoc');if(el)el.textContent='Last full top-balance: '+c.last_eoc_str;}"
            "}catch(e){}},3000);"
            "</script>"
            "<form method=POST action=/save>"
-           "<fieldset><legend>Charge &amp; BMS Control (NVS Persistent)</legend>"
+           "<fieldset><legend>Bank Chain &amp; YamBMS Charge Control (NVS Persistent)</legend>"
+           "<span class=lbl>Packs in Chain</span><select name=pcks>%PCKSOPTS%</select> "
+           "<span style='color:#777;font-size:12px'>(auto-scales CCL/DCL &amp; 0.01C EOC tail current)</span><br>"
            "<span class=lbl>Charge Mode</span><select name=cmode>"
            "<option value=0 %CM0%>UPS Stop Mode (CCL = 0 A when full until Rebulk SOC &mdash; Grid/UPS)</option>"
            "<option value=1 %CM1%>Solar Follow-Float CVL (Step CVL to Float V, keep CCL open &mdash; Solar PV)</option>"
            "</select><br>"
            "<span class=lbl>Rebulk SOC</span><input name=rbsoc type=number min=70 max=99 value='%RBSOC%' style='width:58px'> % "
            "<span style='color:#777;font-size:12px'>(start new Bulk cycle at &le; this SOC, or single pack &le; SOC&minus;2%)</span><br>"
+           "<span class=lbl>EOC Timer</span><input name=eocm type=number min=0 max=120 value='%EOCM%' style='width:58px'> min "
+           "<span style='color:#777;font-size:12px'>(YamBMS max absorption cap at 100% SOC; 0.01C + 180s finishes earlier)</span><br>"
            "<span class=lbl>Float CVL</span><input name=fltv type=number step=0.1 min=49.0 max=53.5 value='%FLTV%' style='width:68px'> V "
            "<span style='color:#777;font-size:12px'>(Solar Follow-Float target, e.g. 50.1 V = 3.34 V/cell for 15S)</span><br>"
            "<span class=lbl>Periodic Rebulk</span><input name=rbdays type=number min=0 max=60 value='%RBDAYS%' style='width:58px'> days "
@@ -1266,10 +1460,18 @@ static String htmlPage() {
     } else {
         eocInfo = "Last full top-balance: waiting for NTP / EOC";
     }
+    String pcksOpts = "<option value=0" + String(cfg.packCount == 0 ? " selected" : "") + ">Auto-Discover on RS485 (214..229 &mdash; " + String(nDisc) + " found)</option>";
+    for (unsigned c = 1; c <= MAX_PACKS; c++) {
+        String rng = (c == 1) ? String(BASE_PACK_ADDR) : (String(BASE_PACK_ADDR) + ".." + String(BASE_PACK_ADDR + c - 1));
+        pcksOpts += "<option value=" + String(c) + (cfg.packCount == c ? " selected>" : ">")
+                    + String(c) + (c == 1 ? " pack (" : " packs (") + rng + ")</option>";
+    }
+    h.replace("%PCKSOPTS%", pcksOpts);
     h.replace("%EOCINFO%", eocInfo);
     h.replace("%CM0%", cfg.chgMode == CHG_MODE_UPS_STOP ? "selected" : "");
     h.replace("%CM1%", cfg.chgMode == CHG_MODE_SOLAR_FLOAT ? "selected" : "");
     h.replace("%RBSOC%", String(cfg.rebulkSoc));
+    h.replace("%EOCM%", String(cfg.eocTimerMin));
     h.replace("%FLTV%", String(cfg.floatVoltDv / 10.0f, 1));
     h.replace("%RBDAYS%", String(cfg.rebulkDays));
     h.replace("%AH1%", cfg.ahCycles ? "selected" : "");
@@ -1295,14 +1497,28 @@ static String htmlPage() {
 
 static void handleRebulk() {
     String act = web.arg("act");
+    if (act == "rescan") {
+        g_rescanBus = true;
+        web.sendHeader("Location", "/");
+        web.send(303);
+        return;
+    }
     if (xSemaphoreTake(mux, pdMS_TO_TICKS(50)) == pdTRUE) {
         if (act == "park") {
             if (agg.valid && agg.soc >= 90) {
-                chgSt.eocLatched     = true;
-                chgSt.forceBulk      = false;
-                chgSt.bulkHoldUntilS = 0;
-                uint16_t ceilDv      = (uint16_t)ceilf(agg.packV * 10.0f);
-                chgSt.activeFloatDv  = max<uint16_t>(cfg.floatVoltDv, ceilDv);
+                chgSt.eocLatched       = true;
+                chgSt.cutoffPhase      = false;
+                chgSt.forceBulk        = false;
+                chgSt.bulkHoldUntilS   = 0;
+                chgSt.cutoffSinceS     = 0;
+                chgSt.fullSinceS       = 0;
+                uint32_t ep            = epochNow();
+                if (ep > 0 && agg.soc == 100) {
+                    cfg.lastEocEpoch = ep;
+                    pendingSaveEocTs = true;
+                }
+                uint16_t ceilDv        = (uint16_t)ceilf(agg.packV * 10.0f);
+                chgSt.activeFloatDv    = max<uint16_t>(cfg.floatVoltDv, ceilDv);
             }
         } else {
             chgSt.forceBulk = true;
@@ -1315,6 +1531,14 @@ static void handleRebulk() {
 }
 
 static void handleSave() {
+    if (web.hasArg("pcks")) {
+        int pkc = web.arg("pcks").toInt();
+        if (pkc < 0 || pkc > MAX_PACKS) pkc = 0;
+        if ((uint8_t)pkc != cfg.packCount) {
+            cfg.packCount = (uint8_t)pkc;
+            if (cfg.packCount == 0) g_rescanBus = true;
+        }
+    }
     if (web.hasArg("cmode")) {
         int cm = web.arg("cmode").toInt();
         cfg.chgMode = (cm == 1) ? CHG_MODE_SOLAR_FLOAT : CHG_MODE_UPS_STOP;
@@ -1324,6 +1548,13 @@ static void handleSave() {
         if (rb < 70) rb = 70;
         if (rb > 99) rb = 99;
         cfg.rebulkSoc = (uint8_t)rb;
+    }
+    if (web.hasArg("eocm")) {
+        int em = web.arg("eocm").toInt();
+        if (em < 0)   em = 0;
+        if (em > 120) em = 120;
+        if (em > 0 && em < 5) em = 5;
+        cfg.eocTimerMin = (uint8_t)em;
     }
     if (web.hasArg("fltv")) {
         float fv = web.arg("fltv").toFloat();
@@ -1407,10 +1638,10 @@ static void handleSave() {
 // HTML page does not show), the Deye poll counters, and the raw limit registers
 // of each pack. This lets you check the 0x100A block remotely. curl http://<ip>/status
 static void handleStatus() {
-    PackSnapshot a; Pack local[NUM_PACKS]; ChargeCtrlState cs;
+    PackSnapshot a; ChargeCtrlState cs;
     if (xSemaphoreTake(mux, pdMS_TO_TICKS(50)) == pdTRUE) {
         a = agg; cs = chgSt;
-        for (unsigned i = 0; i < NUM_PACKS; i++) local[i] = pk[i];
+        for (unsigned i = 0; i < MAX_PACKS; i++) uiPacks[i] = pk[i];
         xSemaphoreGive(mux);
     }
     uint32_t now = millis();
@@ -1429,6 +1660,11 @@ static void handleStatus() {
             eocStr += " (" + String(daysSinceEoc, 1) + " d ago)";
         }
     }
+    int nDisc = 0, nOn = 0;
+    for (unsigned i = 0; i < MAX_PACKS; i++) {
+        if (uiPacks[i].discovered) nDisc++;
+        if (slotActive(i, uiPacks[i], cfg.packCount) && uiPacks[i].s.valid && now - uiPacks[i].s.ts < STALE_MS) nOn++;
+    }
     String j = "{\"fw\":\"" FW_VERSION "\",\"up\":" + String(now / 1000);
     j += ",\"net\":{\"ap\":" + String(apMode ? 1 : 0) +
          ",\"ssid\":\"" + jsonEsc(apMode ? AP_SSID : WiFi.SSID().c_str()) +
@@ -1439,10 +1675,17 @@ static void handleStatus() {
     j += ",\"time\":{\"epoch\":" + String(ep) + ",\"synced\":" + String(ep ? 1 : 0) +
          ",\"local\":\"" + String(localStr) + "\",\"tz\":\"" + String(cfg.tz) +
          "\",\"posix\":\"" + String(tzToPosix(cfg.tz)) + "\",\"ntp\":\"" + String(cfg.ntp1) + "\"}";
-    j += ",\"chg\":{\"mode\":" + String(cfg.chgMode) +
+    j += ",\"chg\":{\"pack_cfg\":" + String(cfg.packCount) +
+         ",\"packs_discovered\":" + String(nDisc) +
+         ",\"packs_online\":" + String(nOn) +
+         ",\"mode\":" + String(cfg.chgMode) +
          ",\"mode_name\":\"" + String(cfg.chgMode == CHG_MODE_SOLAR_FLOAT ? "solar_float" : "ups_stop") +
-         "\",\"state\":\"" + String(chargeStateName(a)) +
+         "\",\"state\":\"" + String(chargeStateName(a, cs.cutoffPhase)) +
          "\",\"eoc_latched\":" + String(cs.eocLatched ? 1 : 0) +
+         ",\"cutoff_s\":" + String(cs.cutoffElapsedS) +
+         ",\"eoc_timer_s\":" + String(cs.eocTimerElapsedS) +
+         ",\"eoc_timer_min\":" + String(cfg.eocTimerMin) +
+         ",\"tail_limit_a\":" + String(cs.tailLimitA, 2) +
          ",\"rebulk_soc\":" + String(cfg.rebulkSoc) +
          ",\"rebulk_days\":" + String(cfg.rebulkDays) +
          ",\"float_target_v\":" + String(cfg.floatVoltDv / 10.0f, 1) +
@@ -1453,6 +1696,8 @@ static void handleStatus() {
          ",\"last_eoc_str\":\"" + jsonEsc(eocStr.c_str()) + "\"}";
     float tavgVal = !isnan(a.tavg) ? a.tavg : ((a.tmin + a.tmax) * 0.5f);
     j += ",\"agg\":{\"valid\":" + String(a.valid ? 1 : 0) +
+         ",\"n_packs\":" + String(a.nPacks) +
+         ",\"total_cap_ah\":" + String((uint32_t)a.capAh * a.nPacks) +
          ",\"soc\":" + String(a.soc) + ",\"v\":" + String(a.packV, 2) +
          ",\"busv\":" + String(a.busV, 2) +
          ",\"i\":" + String(a.current, 2) +
@@ -1476,8 +1721,10 @@ static void handleStatus() {
          ",\"pollAge\":" + String((int32_t)(dPoll == 0xFFFFFFFF ? -1 : (int32_t)dPoll)) +
          ",\"cid\":\"" + String(deye.lastCid2) + "\"}";
     j += ",\"packs\":[";
-    for (unsigned i = 0; i < NUM_PACKS; i++) {
-        Pack &p = local[i];
+    bool firstPackJson = true;
+    for (unsigned i = 0; i < MAX_PACKS; i++) {
+        Pack &p = uiPacks[i];
+        if (!slotActive(i, p, cfg.packCount)) continue;
         bool ok = p.s.valid && now - p.s.ts < STALE_MS;
         uint16_t hi = 0, lo = 0xFFFF;
         for (uint8_t c = 0; c < p.s.nCells; c++) { if (p.s.cells[c] > hi) hi = p.s.cells[c]; if (p.s.cells[c] < lo) lo = p.s.cells[c]; }
@@ -1488,7 +1735,8 @@ static void handleStatus() {
         uint32_t cap = p.s.capAh ? p.s.capAh : 100;
         uint16_t efc = p.s.efcCycles ? p.s.efcCycles : (uint16_t)((p.s.ahTotal + cap / 2) / cap);
         uint16_t raw = p.s.rawCycles ? p.s.rawCycles : p.s.cycles;
-        if (i) j += ",";
+        if (!firstPackJson) j += ",";
+        firstPackJson = false;
         j += "{\"addr\":" + String(p.addr) + ",\"sn\":\"" + String(p.serial) +
              "\",\"ok\":" + String(ok ? 1 : 0) + ",\"age\":" + String(p.s.valid ? (int32_t)(now - p.s.ts) : -1) +
              ",\"cap_ah\":" + String(cap) +
@@ -1526,7 +1774,7 @@ static void appendRegMapJson(String &j, const char *key, uint16_t startReg,
     j += "}";
 }
 
-// Read-only full register & nameplate audit across all packs: GET /audit (or /audit?refresh=1)
+// Read-only full register & nameplate audit across all active packs: GET /audit (or /audit?refresh=1)
 static void handleAudit() {
     if (web.hasArg("refresh")) {
         g_auditRefresh = true;
@@ -1535,19 +1783,23 @@ static void handleAudit() {
     String j;
     j.reserve(10240);
     j += "{\"fw\":\"" FW_VERSION "\",\"refreshQueued\":" + String(web.hasArg("refresh") ? 1 : 0) + ",\"packs\":[";
-    for (unsigned i = 0; i < NUM_PACKS; i++) {
+    bool first = true;
+    for (unsigned i = 0; i < MAX_PACKS; i++) {
         static PackAudit a;   // loopTask is single-threaded: static avoids stack pressure
-        uint8_t addr = PACK_ADDR[i];
+        uint8_t addr = BASE_PACK_ADDR + i;
         char sn[24] = "";
-        bool authed = false;
+        bool authed = false, active = false;
         if (xSemaphoreTake(mux, pdMS_TO_TICKS(100)) == pdTRUE) {
             a = pa[i];
-            addr = pk[i].addr;
+            addr = pk[i].addr ? pk[i].addr : (uint8_t)(BASE_PACK_ADDR + i);
             authed = pk[i].authed;
+            active = slotActive(i, pk[i], cfg.packCount) || a.done;
             strncpy(sn, pk[i].serial, sizeof(sn) - 1);
             xSemaphoreGive(mux);
         }
-        if (i) j += ",";
+        if (!active) continue;
+        if (!first) j += ",";
+        first = false;
         j += "{\"addr\":" + String(addr) +
              ",\"sn\":\"" + jsonEsc(sn) + "\"" +
              ",\"authed\":" + String(authed ? 1 : 0) +
@@ -1714,14 +1966,16 @@ void loop() {
     if (now - lastDisp > 1000) {
         lastDisp = now;
         BankView v{};
-        PackSnapshot a; Pack local[NUM_PACKS];
+        PackSnapshot a; ChargeCtrlState cs;
         if (xSemaphoreTake(mux, pdMS_TO_TICKS(30)) == pdTRUE) {
-            a = agg; for (unsigned i = 0; i < NUM_PACKS; i++) local[i] = pk[i]; xSemaphoreGive(mux);
+            a = agg; cs = chgSt;
+            for (unsigned i = 0; i < MAX_PACKS; i++) uiPacks[i] = pk[i];
+            xSemaphoreGive(mux);
         }
         int np = 0;
-        for (unsigned i = 0; i < NUM_PACKS && i < 6; i++)
-            if (local[i].s.valid && now - local[i].s.ts < STALE_MS) {
-                v.packAddr[np] = local[i].addr; v.packSoc[np] = local[i].s.soc; np++;
+        for (unsigned i = 0; i < MAX_PACKS && np < 8; i++)
+            if (slotActive(i, uiPacks[i], cfg.packCount) && uiPacks[i].s.valid && now - uiPacks[i].s.ts < STALE_MS) {
+                v.packAddr[np] = uiPacks[i].addr; v.packSoc[np] = uiPacks[i].s.soc; np++;
             }
         v.valid = a.valid; v.nPacks = np;
         v.soc = a.soc; v.soh = a.soh; v.packV = a.packV; v.current = a.current;
@@ -1731,7 +1985,7 @@ void loop() {
         ip = WiFi.isConnected() ? WiFi.localIP().toString()
            : (apMode ? ("AP " + WiFi.softAPIP().toString()) : String("WiFi..."));
         v.ip = ip.c_str();
-        v.chgTag = a.valid ? (a.fullStop ? "STOP" : (a.floatMode ? "FLT" : "BULK")) : "";
+        v.chgTag = a.valid ? (a.fullStop ? "STOP" : (a.floatMode ? "FLT" : (cs.cutoffPhase ? "CUT" : "BULK"))) : "";
         v.mqttOn = cfg.mqttEnable; v.mqttOk = mqtt.connected();
         v.deyeAgeMs = deye.lastPollMs ? (now - deye.lastPollMs) : UINT32_MAX;
         displayBank(v);

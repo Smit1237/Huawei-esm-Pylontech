@@ -124,7 +124,8 @@ void displayBank(const BankView &v) {
     spr.drawString("ESM bank", 6, 2, 2);
     if (v.chgTag && v.chgTag[0]) {
         uint16_t tagCol = !strcmp(v.chgTag, "STOP") ? TFT_GREEN
-                        : (!strcmp(v.chgTag, "FLT") ? TFT_YELLOW : TFT_ORANGE);
+                        : (!strcmp(v.chgTag, "FLT") ? TFT_CYAN
+                        : (!strcmp(v.chgTag, "CUT") ? TFT_YELLOW : TFT_ORANGE));
         spr.setTextColor(tagCol, TFT_BLACK);
         spr.drawString(v.chgTag, 82, 2, 2);
     }
@@ -164,13 +165,21 @@ void displayBank(const BankView &v) {
     spr.drawString(buf, 234, 52, 4);
     spr.setTextDatum(TL_DATUM);
 
-    // per-pack SOC row
+    // per-pack SOC row (scales automatically from 1..4 packs in Font 2 to 5..8+ in Font 1)
     spr.setTextColor(TFT_SILVER, TFT_BLACK);
-    int x = 6;
-    for (int i = 0; i < v.nPacks && i < 6; i++) {
-        snprintf(buf, sizeof(buf), "%d:%d%%", v.packAddr[i], v.packSoc[i]);
-        spr.drawString(buf, x, 80, 2);
-        x += 58;
+    if (v.nPacks <= 4) {
+        int x = 6;
+        for (int i = 0; i < v.nPacks; i++) {
+            snprintf(buf, sizeof(buf), "%d:%d%%", v.packAddr[i], v.packSoc[i]);
+            spr.drawString(buf, x, 80, 2);
+            x += 58;
+        }
+    } else {
+        int shown = v.nPacks > 8 ? 8 : v.nPacks;
+        for (int i = 0; i < shown; i++) {
+            snprintf(buf, sizeof(buf), "%d:%d%%", v.packAddr[i], v.packSoc[i]);
+            spr.drawString(buf, 6 + (i % 4) * 58, 78 + (i / 4) * 11, 1);
+        }
     }
 
     // Limits and link line
